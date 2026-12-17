@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>On Cue — Vosk Speech Recognition Prototype</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 1rem; background: #111; color: #eee; }
+  h1 { font-size: 1.1rem; margin: 0 0 0.5rem; }
+  p { font-size: 0.9rem; line-height: 1.4; color: #ccc; }
+  .status { font-size: 0.9rem; margin: 0.75rem 0; padding: 0.5rem; background: #222; border-radius: 6px; }
+  .status b { color: #6cf; }
+  .grammar { font-family: ui-monospace, monospace; font-size: 0.8rem; color: #9c6; word-break: break-word; }
+  label { font-size: 0.9rem; display: block; margin: 0.4rem 0; }
+  button { font-size: 1rem; padding: 0.75rem 1.2rem; margin: 0.25rem 0.25rem 0.25rem 0; border: none; border-radius: 6px; cursor: pointer; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  #load { background: #2a6; color: #fff; }
+  #start { background: #2a6; color: #fff; }
+  #stop { background: #a33; color: #fff; }
+  #test { background: #26a; color: #fff; }
+  #clear, #copy-log, #download-log { background: #444; color: #eee; }
+  #log { margin-top: 1rem; height: 50vh; overflow-y: auto; background: #000; padding: 0.5rem; border-radius: 6px; font-family: ui-monospace, monospace; font-size: 0.8rem; white-space: pre-wrap; }
+  .final { color: #9f9; font-weight: bold; }
+  .partial { color: #888; }
+  .err { color: #f55; font-weight: bold; }
+</style>
+</head>
+<body>
+
+<h1>On Cue — Vosk Speech Recognition Prototype <span id="version" style="color:#6cf; font-size:0.7rem;"></span></h1>
+<p>Throwaway test, not part of the real app. Loads <code>vosk-browser</code> (WASM, grammar-constrained mode) from a CDN and the small English model from a public host, restricted to On Cue's actual 9 command words plus <code>[unk]</code> — the point is collecting real recognition data per word, including homophone misses, to feed into a matcher alias list.</p>
+<p>The automated test below works via <b>acoustic loopback</b> — it actually plays each word out of the phone's speaker and lets the real microphone pick it up, since <code>speechSynthesis</code> exposes no raw audio stream to pipe in directly. That makes it a test of "can this phone's mic hear this phone's speaker," not a perfect stand-in for a human voice — useful extra signal, not a replacement for testing by actually talking to it.</p>
+
+<div class="status">
+  Model: <b id="model-state">not loaded</b> ·
+  Listening: <b id="listen-state">no</b>
+</div>
+<p class="grammar">Grammar: <span id="grammar-text"></span></p>
+<p class="status">English voices found: <span id="voices-text">(detecting...)</span></p>
+<label><input type="checkbox" id="echo-cancel" checked> Echo cancellation (on = matches real app settings; off may capture the speaker loopback more faithfully)</label>
+<label><input type="checkbox" id="oncue-prefix"> Require a cue-word prefix (wake-word test — TTS speaks "oncue start" etc. as one natural word, grammar listens for "on cue start" as two real dictionary words, since Vosk's lexicon has no entry for "oncue" itself; distractors stay unprefixed, simulating incidental background speech)</label>
+<label>Voice for automated test: <select id="voice-select"><option value="__all__">All English voices</option></select></label>
+
+<button id="load">Load model</button>
+<button id="start" disabled>Start listening</button>
+<button id="stop" disabled>Stop listening</button>
+<button id="test" disabled>Run automated test</button>
+<button id="clear">Clear log</button>
+<button id="copy-log">Copy log</button>
+<button id="download-log">Download log</button>
+
+<div id="log"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/vosk-browser@0.0.8/dist/vosk.js"></script>
+<script>
+const PAGE_VERSION = 'v7-2026-11-13-on-cue-two-words';
+const MODEL_URL = 'https://ccoreilly.github.io/vosk-browser/models/vosk-model-small-en-us-0.15.tar.gz';
+const SAMPLE_RATE = 16000;
+// The real, full union of On Cue's command words across all listening
+// windows (src/engine/voice.ts).
+const BASE_REAL_WORDS = ['start', 'go', 'resume', 'pause', 'stop', 'end', 'done', 'finished', 'continue'];
+// Reusing snap/crackle/pop specifically because a manual test already gave
+// us one data point for them to compare against ("pop" misheard as "pause").
+// These are deliberately never prefixed with "oncue" even in prefix mode —
+// they simulate incidental background speech, which wouldn't say it either.
+const DISTRACTOR_WORDS = ['snap', 'crackle', 'pop', 'yes', 'no', 'okay'];
+
+// '[unk]' is required, not optional: without it the decoder has no "none of
+// the above" option and gets stuck on any audio that doesn't match one of
+// the real words (confirmed via Vosk's own grammar-mode docs during this
+// prototype's design). Grammar/test words are computed fresh each time
+// (not a fixed const) so the prefix toggle can change them live.
+//
+// Spoken and grammar prefixes deliberately differ: confirmed live that
+// Vosk's small English model has no lexicon entry for "oncue" (not a real
+// dictionary word) — every "oncue X" utterance came back as "[unk] X" with
+// X always correct, across 45/45 trials (5 voices x 9 words). "on" and
+// "cue" are both ordinary words Vosk does know, so the grammar listens for
+// "on cue X" while TTS still speaks the natural one-word "oncue X" — this
+// tests whether a naturally-spoken "oncue" lands close enough to a
+// deliberately-separated "on cue" for the decoder to match it.
+function currentSpokenPrefix() {
+  return oncuePrefixToggle.checked ? 'oncue ' : '';
+}
+function currentGrammarPrefix() {
+  return oncuePrefixToggle.checked ? 'on cue ' : '';
+}
+function currentGrammarWords() {
+  return [...BASE_REAL_WORDS.map((w) => currentGrammarPrefix() + w), '[unk]'];
+}
+function currentTestWords() {
+  return [
+    ...BASE_REAL_WORDS.map((w) => ({ word: currentSpokenPrefix() + w, expected: currentGrammarPrefix() + w })),
+    ...DISTRACTOR_WORDS.map((w) => ({ word: w, expected: '[unk]' })),
+  ];
+}
+
+const modelStateEl = document.getElementById('model-state');
+const listenStateEl = document.getElementById('listen-state');
+const grammarTextEl = document.getElementById('grammar-text');
+const voicesTextEl = document.getElementById('voices-text');
+const echoCancelToggle = document.getElementById('echo-cancel');
+const oncuePrefixToggle = document.getElementById('oncue-prefix');
+const voiceSelect = document.getElementById('voice-select');
+const logEl = document.getElementById('log');
+const loadBtn = document.getElementById('load');
+const startBtn = document.getElementById('start');
+const stopBtn = document.getElementById('stop');
+const testBtn = document.getElementById('test');
+const clearBtn = document.getElementById('clear');
+const copyLogBtn = document.getElementById('copy-log');
+const downloadLogBtn = document.getElementById('download-log');
+
+function refreshGrammarText() {
+  grammarTextEl.textContent = JSON.stringify(currentGrammarWords());
+}
+refreshGrammarText();
+oncuePrefixToggle.addEventListener('change', refreshGrammarText);
+
+let model = null;
+let recognizer = null;
+let audioContext = null;
+let mediaStream = null;
+let recognizerNode = null;
+let silentGain = null;
+let lastHeard = ''; // most recent partial/final text from the live recognizer
+let voices = [];
+
+const entries = [];
+const plainEntries = []; // HTML-free mirror of `entries`, for copy/download
+function renderLog() {
+  logEl.innerHTML = entries.join('\n');
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function log(msg, cls) {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const ms = String(now.getMilliseconds()).padStart(3, '0');
+  const prefix = `[${hh}:${mm}:${ss}.${ms}] `;
+  plainEntries.push(prefix + msg);
+  const safe = String(msg).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const line = cls ? `<span class="${cls}">${prefix}${safe}</span>` : `${prefix}${safe}`;
+  entries.push(line);
+  renderLog();
+}
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function loadVoices() {
+  // getVoices() returns every voice installed on the device regardless of
+  // language (confirmed live: an Android phone offered an Assamese (India)
+  // voice) — testing non-English voices against an English-only Vosk
+  // grammar would just measure mispronunciation, not recognition quality.
+  voices = speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith('en'));
+  voicesTextEl.textContent = voices.length ? voices.map((v) => `${v.name} (${v.lang})`).join(', ') : '(none detected yet)';
+
+  const previousSelection = voiceSelect.value;
+  voiceSelect.innerHTML = '<option value="__all__">All English voices</option>' +
+    voices.map((v, i) => `<option value="${i}">${v.name} (${v.lang})</option>`).join('');
+  if ([...voiceSelect.options].some((o) => o.value === previousSelection)) voiceSelect.value = previousSelection;
+}
+speechSynthesis.addEventListener('voiceschanged', loadVoices);
+loadVoices();
+
+// A fresh recognizer per utterance — Vosk's partial results accumulate into
+// one growing phrase for as long as a recognizer instance lives (confirmed
+// live: "snap crackle pop" spoken as one utterance built up as one
+// continuous partial "[unk] [unk] pause"). Tearing down and recreating
+// between words, rather than reusing one across many, keeps each result
+// isolated to exactly one spoken word — both for manual listening and for
+// the automated test loop below.
+function createRecognizer() {
+  recognizer = new model.KaldiRecognizer(SAMPLE_RATE, JSON.stringify(currentGrammarWords()));
+  lastHeard = '';
+  recognizer.on('result', (message) => {
+    lastHeard = message.result.text || lastHeard;
+    log(`FINAL: "${message.result.text}"`, 'final');
+  });
+  recognizer.on('partialresult', (message) => {
+    const partial = message.result.partial;
+    if (partial) { lastHeard = partial; log(`partial: "${partial}"`, 'partial'); }
+  });
+}
+function destroyRecognizer() {
+  if (recognizer) { recognizer.remove(); recognizer = null; }
+}
+function swapRecognizer() {
+  destroyRecognizer();
+  createRecognizer();
+}
+
+// Shared by the manual Start/Stop buttons and the automated test — one
+// audio pipeline, not two parallel code paths to keep in sync.
+async function startAudioPipeline() {
+  const echoCancellation = echoCancelToggle.checked;
+  mediaStream = await navigator.mediaDevices.getUserMedia({
+    video: false,
+    audio: { echoCancellation, noiseSuppression: true, channelCount: 1, sampleRate: SAMPLE_RATE },
+  });
+  createRecognizer();
+
+  audioContext = new AudioContext();
+  // Creating/resuming an AudioContext only reliably counts as "within a user
+  // gesture" if it happens synchronously in the click handler — the await
+  // above already broke that chain, so some browsers leave it suspended
+  // (silently dropping all audio) unless explicitly resumed here.
+  if (audioContext.state === 'suspended') await audioContext.resume();
+  log(`AudioContext state: ${audioContext.state} (echoCancellation: ${echoCancellation})`);
+
+  const source = audioContext.createMediaStreamSource(mediaStream);
+  recognizerNode = audioContext.createScriptProcessor(4096, 1, 1);
+  let audioProcessCount = 0;
+  recognizerNode.onaudioprocess = (event) => {
+    audioProcessCount++;
+    if (audioProcessCount === 1) log('onaudioprocess: first callback fired, audio pipeline is live', 'final');
+    try {
+      recognizer.acceptWaveform(event.inputBuffer);
+    } catch (e) {
+      log(`acceptWaveform failed: ${e.message || e}`, 'err');
+    }
+  };
+  source.connect(recognizerNode);
+  // Some browsers only pull a ScriptProcessorNode into the active audio
+  // graph (onaudioprocess firing at all) if it's connected through to the
+  // destination — route through a silent gain node so that's satisfied
+  // without the raw mic audio becoming audible (feedback risk otherwise).
+  silentGain = audioContext.createGain();
+  silentGain.gain.value = 0;
+  recognizerNode.connect(silentGain);
+  silentGain.connect(audioContext.destination);
+
+  listenStateEl.textContent = 'yes';
+}
+
+function stopAudioPipeline() {
+  if (recognizerNode) { recognizerNode.onaudioprocess = null; recognizerNode.disconnect(); recognizerNode = null; }
+  if (silentGain) { silentGain.disconnect(); silentGain = null; }
+  if (audioContext) { audioContext.close(); audioContext = null; }
+  if (mediaStream) { mediaStream.getTracks().forEach((t) => t.stop()); mediaStream = null; }
+  destroyRecognizer();
+  listenStateEl.textContent = 'no';
+}
+
+loadBtn.addEventListener('click', async () => {
+  loadBtn.disabled = true;
+  modelStateEl.textContent = 'loading (~40MB, be patient)...';
+  log(`loading model from ${MODEL_URL}`);
+  try {
+    model = await Vosk.createModel(MODEL_URL);
+    modelStateEl.textContent = 'loaded';
+    log('model loaded', 'final');
+    startBtn.disabled = false;
+    testBtn.disabled = false;
+  } catch (e) {
+    modelStateEl.textContent = 'failed';
+    log(`model load failed: ${e.message || e}`, 'err');
+    loadBtn.disabled = false;
+  }
+});
+
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  testBtn.disabled = true;
+  try {
+    await startAudioPipeline();
+    stopBtn.disabled = false;
+    log('listening started', 'final');
+  } catch (e) {
+    log(`getUserMedia failed: ${e.message || e}`, 'err');
+    startBtn.disabled = false;
+    testBtn.disabled = false;
+  }
+});
+
+stopBtn.addEventListener('click', () => {
+  stopBtn.disabled = true;
+  stopAudioPipeline();
+  startBtn.disabled = false;
+  testBtn.disabled = false;
+  log('listening stopped', 'final');
+});
+
+function speakAndWait(text, voice) {
+  return new Promise((resolve) => {
+    const u = new SpeechSynthesisUtterance(text);
+    if (voice) u.voice = voice;
+    u.onend = resolve;
+    u.onerror = resolve; // don't hang the test loop on a single TTS failure
+    speechSynthesis.speak(u);
+  });
+}
+
+testBtn.addEventListener('click', async () => {
+  testBtn.disabled = true;
+  startBtn.disabled = true;
+  try {
+    await startAudioPipeline();
+  } catch (e) {
+    log(`getUserMedia failed: ${e.message || e}`, 'err');
+    testBtn.disabled = false;
+    startBtn.disabled = false;
+    return;
+  }
+
+  const selection = voiceSelect.value;
+  const testVoices = selection === '__all__'
+    ? (voices.length ? voices : [null]) // null = browser default voice
+    : [voices[Number(selection)]];
+  const testWords = currentTestWords();
+  for (const voice of testVoices) {
+    const voiceName = voice ? voice.name : '(default)';
+    let correct = 0, total = 0, distractorCorrect = 0, distractorTotal = 0;
+    log(`--- starting voice: ${voiceName} ---`, 'final');
+    for (const { word, expected } of testWords) {
+      swapRecognizer();
+      log(`SPEAKING: "${word}" (voice: ${voiceName})`);
+      await speakAndWait(word, voice);
+      await sleep(700); // let trailing partial/final results land
+      const heard = lastHeard.trim();
+      const pass = heard === expected;
+      const isDistractor = expected === '[unk]';
+      if (isDistractor) { distractorTotal++; if (pass) distractorCorrect++; }
+      else { total++; if (pass) correct++; }
+      log(`said="${word}" (${voiceName}) -> heard="${heard || '(nothing)'}" ${pass ? 'PASS' : 'FAIL'}`, pass ? 'final' : 'err');
+      await sleep(500);
+    }
+    log(`--- ${voiceName}: ${correct}/${total} real words correct, ${distractorCorrect}/${distractorTotal} distractors correctly rejected ---`, 'final');
+  }
+
+  stopAudioPipeline();
+  testBtn.disabled = false;
+  startBtn.disabled = false;
+});
+
+clearBtn.addEventListener('click', () => {
+  entries.length = 0;
+  plainEntries.length = 0;
+  renderLog();
+});
+
+copyLogBtn.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(plainEntries.join('\n'));
+    log('log copied to clipboard', 'final');
+  } catch (e) {
+    log(`clipboard copy failed: ${e.message || e}`, 'err');
+  }
+});
+
+downloadLogBtn.addEventListener('click', () => {
+  const blob = new Blob([plainEntries.join('\n')], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `vosk-test-log-${Date.now()}.txt`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
+
+document.getElementById('version').textContent = PAGE_VERSION;
+log(`page loaded, script version: ${PAGE_VERSION}`);
+</script>
+
+</body>
+</html>
